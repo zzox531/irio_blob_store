@@ -48,14 +48,6 @@ Identical blobs are deduplicated by a content hash computed by the storage nodes
 replicas are restored and unneeded ones deleted in the background, driven by a Kafka task
 queue.
 
-\medskip\noindent
-\begin{tabularx}{\textwidth}{@{}l X l@{}}
-\toprule
-\textbf{Date} & \textbf{Comment} & \textbf{Author} \\
-\midrule
-2026-12-17 & Initial version of the design document & \\
-\bottomrule
-\end{tabularx}
 
 % ============================================================
 \section{Overview}
@@ -537,16 +529,5 @@ hash); \textbf{load} tests (many clients, large blobs).
   \item PyJWT -- \url{https://pyjwt.readthedocs.io/}
   \item Prometheus Python client -- \url{https://prometheus.github.io/client_python/}
 \end{itemize}
-
-% ============================================================
-\section{Glossary}
-\begin{description}
-  \item[Blob] An opaque binary object stored by the system.
-  \item[Replica] One copy of a blob on one storage node.
-  \item[Primary node] The storage node that receives a write and forwards it to the two secondaries.
-  \item[Deduplication] Storing identical content only once, detected by \code{blob\_hash}.
-  \item[Zone] An independent failure domain hosting nodes.
-  \item[Exactly-once processing] Every task processed once, with no duplicates and no losses.
-\end{description}
 
 \end{document}
