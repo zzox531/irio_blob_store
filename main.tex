@@ -1,0 +1,552 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit}
+\usepackage{pgf-umlsd}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{noitemsep,topsep=3pt}
+\setlength{\emergencystretch}{2em}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\tblgroup}[1]{\multicolumn{3}{@{}l}{#1} \\}
+
+% pgf-umlsd's \mess uses the label as a node name, which breaks on commas,
+% parentheses and \_ ; \msg draws the same arrow without naming nodes.
+\newcommand{\msg}[4][0]{%
+  \stepcounter{seqlevel}%
+  \path (#2)+(0,-\theseqlevel*\unitfactor-0.7*\unitfactor) node (mess from) {};%
+  \addtocounter{seqlevel}{#1}%
+  \path (#4)+(0,-\theseqlevel*\unitfactor-0.7*\unitfactor) node (mess to) {};%
+  \draw[->,>=angle 60] (mess from) -- (mess to) node[midway, above] {#3};%
+}
+
+\title{\textbf{[IRIO] BlobStore}\\[4pt]\large Software Design Document}
+\author{}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{Project Description}
+\textbf{BlobStore} is a distributed, horizontally scalable blob storage service. Authenticated
+users (Firebase) upload, download and delete binary objects (blobs). Blob data is spread
+across storage nodes in several zones; all metadata lives in an external database assumed to
+be always available. Every blob is kept in three replicas in different zones: the client
+streams it to a primary storage node, which forwards it to two secondaries at the same time.
+Identical blobs are deduplicated by a content hash computed by the storage nodes. Missing
+replicas are restored and unneeded ones deleted in the background, driven by a Kafka task
+queue.
+
+\medskip\noindent
+\begin{tabularx}{\textwidth}{@{}l X l@{}}
+\toprule
+\textbf{Date} & \textbf{Comment} & \textbf{Author} \\
+\midrule
+2026-12-17 & Initial version of the design document & \\
+\bottomrule
+\end{tabularx}
+
+% ============================================================
+\section{Overview}
+This document describes the architecture, data model, main operations, infrastructure and
+software stack of BlobStore. It is written for the project team and the course instructors and is the
+reference for implementation. In scope are the client API, authentication, node placement,
+deduplication, background replication and deletion, zone failover, monitoring and testing.
+The metadata database itself is an external service and is not implemented as part of the project.
+
+\paragraph{Requirements}
+\begin{enumerate}[label=R\arabic*.]
+  \item Users are authenticated with Firebase ID tokens.
+  \item The system scales horizontally: if one storage node cannot fit a blob, another node is chosen.
+  \item Metadata is stored in an external database that is assumed never to go down.
+  \item A load balancer distributes requests and redirects traffic to another zone if one zone goes down.
+  \item Every blob is stored in three replicas, in different zones.
+  \item All components expose metrics and health information for monitoring.
+\end{enumerate}
+
+% ============================================================
+\section{System Architecture}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=1.2cm and 1.6cm,
+  box/.style={draw, rounded corners, minimum width=2.8cm, minimum height=0.9cm, align=center, font=\small},
+  ext/.style={box, fill=gray!15},
+  arr/.style={-{Stealth}, thick},
+  dat/.style={-{Stealth}, thick, dashed}
+]
+  \node[box] (client) {Client};
+  \node[box, below=of client] (lb) {Load Balancer};
+  \node[box, below=of lb] (coord) {Coordinator(s)};
+  \node[ext, left=of coord] (fb) {Firebase};
+  \node[ext, right=of coord] (db) {Metadata DB};
+  \node[box, below=of coord] (sn) {Storage Nodes\\(multiple zones)};
+  \node[ext, below=of db] (kafka) {Kafka};
+  \node[box, below=of kafka] (rep) {Replicator};
+  \node[ext, below=of fb, yshift=-2.1cm] (mon) {Prometheus\\+ Grafana};
+
+  \draw[arr] (client) -- (lb);
+  \draw[arr] (lb) -- (coord);
+  \draw[arr] (coord) -- (fb);
+  \draw[arr] (coord) -- (db);
+  \draw[arr] (coord) -- node[above, sloped, font=\footnotesize]{tasks} (kafka);
+  \draw[arr, <->] (coord) -- (sn);
+  \draw[arr, <->] (kafka) -- (rep);
+  \draw[arr, <->] (rep.west) -| (sn.south);
+  \draw[arr] (rep.east) -- ++(0.6,0) |- (db.east);
+  \draw[dat, <->] (client.west) -- ([xshift=-0.5cm]client.west -| fb.west) |- node[pos=0.25, left, font=\footnotesize]{blob data} (sn.west);
+  \draw[arr, dotted] (mon) -- node[above, sloped, font=\footnotesize]{scrape} (sn);
+\end{tikzpicture}
+\caption{High-level architecture. Dashed: direct blob transfer between client and storage node.}
+\end{figure}
+
+\begin{description}
+  \item[Load Balancer] Distributes client requests and fails over to other zones.
+  \item[Coordinator] Stateless; any number can run. Verifies Firebase tokens, picks storage
+    nodes with free space, issues short-lived upload and read tokens, receives write
+    confirmations, deduplicates, updates the metadata DB and adds deletion tasks.
+  \item[Storage Node] Stores blobs on its local disk and serves them directly to clients
+    holding a valid token. As the primary node of a write it forwards incoming data to the
+    two secondaries; all three hash the data and compare hashes. Copies and deletes replicas
+    on request from the Replicator (deleting a missing blob counts as success) and reports
+    the results to it.
+  \item[Replicator] Keeps every blob at exactly three replicas. Its \emph{task consumer}
+    processes replication and deletion tasks from Kafka; the \emph{periodic Replicator} scans
+    the DB for missing or excess replicas and stuck operations and adds tasks for them.
+\end{description}
+Blob data never passes through the Coordinator: it only grants access.
+
+% ============================================================
+\section{Data Dictionary}
+
+\begin{tabularx}{\textwidth}{@{}l X l@{}}
+\toprule
+\textbf{Field} & \textbf{Notes} & \textbf{Type} \\
+\midrule
+\tblgroup{\textbf{Users}}
+\code{user\_id} & Primary key; Firebase user identifier & VARCHAR \\
+\code{email} & User e-mail / login & VARCHAR \\
+\midrule
+\tblgroup{\textbf{Blobs}}
+\code{blob\_id} & Primary key & UUID \\
+\code{blob\_hash} & Content hash computed by the storage nodes; used for deduplication.
+  \code{NULL} while \code{UPLOADING} & VARCHAR \\
+\code{blob\_size} & Size in bytes & BIGINT \\
+\code{blob\_status} & \code{AVAILABLE}, \code{UPLOADING} or \code{DELETING} & ENUM \\
+\code{update\_time} & Time of the last status change & TIMESTAMP \\
+\midrule
+\tblgroup{\textbf{UserBlobs} -- key (\code{user\_id}, \code{blob\_id}); one row per owner of a blob}
+\code{user\_id} & Foreign key to \code{Users} & VARCHAR \\
+\code{blob\_id} & Foreign key to \code{Blobs} & UUID \\
+\midrule
+\tblgroup{\textbf{StorageNodes}}
+\code{node\_id} & Primary key & UUID \\
+\code{address} & Internal (cluster DNS) address; the public URL is derived from \code{node\_id} & VARCHAR \\
+\code{zone} & Zone the node runs in & VARCHAR \\
+\code{max\_storage} & Capacity in bytes & BIGINT \\
+\code{used\_storage} & Bytes used or reserved by replicas in any status & BIGINT \\
+\code{status} & \code{OK} or \code{DOWN} & ENUM \\
+\midrule
+\tblgroup{\textbf{BlobLocations} -- key (\code{blob\_id}, \code{node\_id}); one row per replica}
+\code{blob\_id} & Foreign key to \code{Blobs} & UUID \\
+\code{node\_id} & Foreign key to \code{StorageNodes} & UUID \\
+\code{replica\_status} & \code{AVAILABLE}, \code{UPLOADING} or \code{DELETING} & ENUM \\
+\code{update\_time} & Time of the last status change & TIMESTAMP \\
+\bottomrule
+\end{tabularx}
+
+% ============================================================
+\section{Software Domain Design}
+
+\subsection{Write}
+The hash cannot come from the client: a client could send a guessed hash instead of the data
+and gain access to someone else's blob. So the blob is uploaded first, the storage nodes
+hash it, and deduplication happens afterwards; to avoid losing a new blob, the upload goes
+to three nodes at once.
+\begin{enumerate}
+  \item The client sends \code{blob\_size} and its Firebase token to a Coordinator, which
+    verifies the token and resolves \code{user\_id}.
+  \item In one atomic DB operation the Coordinator finds three \code{OK} nodes in different
+    zones with $\code{max\_storage} - \code{used\_storage} \geq \code{blob\_size}$ and picks one
+    as primary. It inserts a \code{Blobs} row (\code{blob\_hash = NULL}, \code{UPLOADING}) and
+    three \code{BlobLocations} rows (\code{UPLOADING}), and adds \code{blob\_size} to each
+    node's \code{used\_storage}. If no such nodes exist, it returns a no-space error.
+  \item The Coordinator returns the primary's address, \code{blob\_id} and a signed upload
+    token carrying \code{user\_id} and the secondaries' addresses; the nodes verify the
+    token themselves.
+  \item The client streams the blob to the primary, which forwards it to both secondaries.
+    The nodes hash the data as it arrives and check that their hashes match; the primary
+    then confirms (\code{blob\_id}, \code{user\_id}, \code{blob\_hash}) to the Coordinator.
+  \item In one atomic DB operation the Coordinator looks for an \code{AVAILABLE} blob with
+    the same hash:
+  \begin{itemize}
+    \item \textbf{found} -- add (\code{user\_id}, existing \code{blob\_id}) to
+      \code{UserBlobs}, mark the new upload \code{DELETING} and add a deletion task;
+    \item \textbf{not found} -- set \code{blob\_hash}, mark the blob and its replicas
+      \code{AVAILABLE} and add (\code{user\_id}, \code{blob\_id}) to \code{UserBlobs}.
+  \end{itemize}
+    The resulting \code{blob\_id} goes back through the primary to the client.
+\end{enumerate}
+Since an \code{UPLOADING} blob has no hash and the check-and-update is atomic, concurrent
+uploads of the same content are resolved by whichever confirmation reaches the DB first; the
+others become duplicates. Uploads that never complete are cleaned up by the periodic
+Replicator.
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{c}{Client}
+  \newinst[0.8]{co}{Coordinator}
+  \newinst[0.8]{fb}{Firebase}
+  \newinst[0.8]{db}{Metadata DB}
+
+  \begin{call}{c}{write(size, token)}{co}{P addr, id, token}
+    \begin{call}{co}{verify(token)}{fb}{user\_id}\end{call}
+    \begin{call}{co}{atomic: reserve 3 nodes}{db}{blob\_id}\end{call}
+  \end{call}
+\end{sequencediagram}
+\caption{Write, part 1: choosing and reserving the nodes (P -- primary, S1, S2 -- secondaries).}
+\end{figure}
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{c}{Client}
+  \newinst[1.4]{p}{Primary}
+  \newinst[0.6]{s}{Secondaries}
+  \newinst[0.6]{co}{Coordinator}
+  \newinst[1.6]{db}{Metadata DB}
+  \newinst[0.4]{k}{Kafka}
+
+  \begin{call}{c}{stream(blob, token)}{p}{blob\_id}
+    \begin{call}{p}{forward(blob)}{s}{hashes}\end{call}
+    \begin{call}{p}{confirm(id, user, hash)}{co}{blob\_id}
+      \begin{call}{co}{atomic: find hash, update}{db}{found?}\end{call}
+      \begin{sdblock}{opt}{duplicate found}
+        \msg{co}{deletion task}{k}
+      \end{sdblock}
+    \end{call}
+  \end{call}
+\end{sequencediagram}
+\caption{Write, part 2: streaming, hash comparison and confirmation.}
+\end{figure}
+
+\subsection{Read and Delete}
+\textbf{Read.} After verifying the token, the Coordinator returns \code{blob\_not\_found}
+unless the user owns the blob (\code{UserBlobs}) and it is \code{AVAILABLE}. Otherwise it
+picks any \code{AVAILABLE} replica on an \code{OK} node and returns its address and a signed
+read token; the client downloads the blob directly.
+
+\textbf{Delete} is asynchronous. With the same ownership check, if other users also own the
+blob, only the user's \code{UserBlobs} row is removed. If the user is the last owner, the
+Coordinator also marks the blob and its replicas \code{DELETING} and adds a deletion task;
+the Replicator removes the replicas later (Section~\ref{sec:deletion-task}).
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{c}{Client}
+  \newinst[0.8]{co}{Coordinator}
+  \newinst[0.8]{fb}{Firebase}
+  \newinst[0.8]{db}{Metadata DB}
+  \newinst[0.8]{sn}{Storage Node}
+
+  \begin{call}{c}{read(blob\_id, token)}{co}{id, addr, token}
+    \begin{call}{co}{verify(token)}{fb}{user\_id}\end{call}
+    \begin{call}{co}{check Blobs, UserBlobs}{db}{node}\end{call}
+  \end{call}
+  \begin{call}{c}{download(blob\_id, token)}{sn}{blob}
+  \end{call}
+\end{sequencediagram}
+\caption{Read of a blob.}
+\end{figure}
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{c}{Client}
+  \newinst[0.8]{co}{Coordinator}
+  \newinst[0.8]{fb}{Firebase}
+  \newinst[0.8]{db}{Metadata DB}
+  \newinst[0.8]{k}{Kafka}
+
+  \begin{call}{c}{delete(blob\_id, token)}{co}{success}
+    \begin{call}{co}{verify(token)}{fb}{user\_id}\end{call}
+    \begin{call}{co}{check blob, owner; count owners}{db}{n}\end{call}
+    \begin{sdblock}{alt}{n $>$ 1}
+      \begin{call}{co}{remove user's row}{db}{}\end{call}
+    \end{sdblock}
+    \begin{sdblock}{else}{n = 1}
+      \begin{call}{co}{set DELETING, remove user's row}{db}{}\end{call}
+      \msg{co}{deletion task}{k}
+    \end{sdblock}
+  \end{call}
+\end{sequencediagram}
+\caption{Delete of a blob.}
+\end{figure}
+
+\subsection{Replicator Tasks}
+Deletion tasks are added by the Coordinator and the periodic Replicator; replication tasks
+only by the periodic Replicator. Since writes already create three replicas, replication only
+repairs blobs that lost copies (e.g.\ a lost node, disk or zone). Both task types carry a
+\code{blob\_id}.
+
+\paragraph{Replication task.} In one atomic DB operation the Replicator checks that the blob
+is \code{AVAILABLE} and counts its healthy replicas $n$ (\code{AVAILABLE} or
+\code{UPLOADING}). If $n < 3$, it picks a source node and $3 - n$ target nodes in different
+zones, inserts \code{UPLOADING} rows for them and reserves their space. Each target copies
+the blob from the source and reports back; the Replicator then sets the replica to
+\code{AVAILABLE}, unless it has meanwhile become \code{DELETING}.
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{r}{Replicator}
+  \newinst[0.8]{k}{Kafka}
+  \newinst[0.8]{db}{Metadata DB}
+  \newinst[0.8]{tn}{Target Node}
+  \newinst[0.8]{sn}{Source Node}
+
+  \begin{call}{r}{consume}{k}{replicate(blob\_id)}\end{call}
+  \begin{call}{r}{AVAILABLE? count copies}{db}{n $<$ 3}\end{call}
+  \begin{call}{r}{atomic: rows UPLOADING, used += size}{db}{}\end{call}
+  \begin{sdblock}{loop}{for each of the $3 - n$ target nodes}
+    \msg{r}{copy(blob\_id, source addr)}{tn}
+    \begin{call}{tn}{fetch blob}{sn}{blob}\end{call}
+    \msg{tn}{copy done}{r}
+    \begin{call}{r}{if UPLOADING: AVAILABLE}{db}{}\end{call}
+  \end{sdblock}
+\end{sequencediagram}
+\caption{Processing of a replication task.}
+\end{figure}
+
+\paragraph{Deletion task.}\label{sec:deletion-task} The Replicator sends a delete request for
+each of the blob's \code{DELETING} replicas. For each reported deletion it atomically removes
+the \code{BlobLocations} row and, only if a row was actually removed, releases the node's
+space (so a repeated report does not release it twice). If the blob itself is
+\code{DELETING} and no replicas remain, its \code{Blobs} row is removed; otherwise only
+excess replicas were deleted.
+
+\begin{figure}[H]
+\centering\footnotesize
+\begin{sequencediagram}
+  \newthread[white]{r}{Replicator}
+  \newinst[0.8]{k}{Kafka}
+  \newinst[0.8]{db}{Metadata DB}
+  \newinst[0.8]{sn}{Storage Node}
+
+  \begin{call}{r}{consume}{k}{delete(blob\_id)}\end{call}
+  \begin{call}{r}{find DELETING replicas}{db}{nodes}\end{call}
+  \begin{sdblock}{loop}{for each DELETING replica}
+    \msg{r}{delete(blob\_id)}{sn}
+    \msg{sn}{deleted}{r}
+    \begin{call}{r}{atomic: remove row, used -= size}{db}{}\end{call}
+  \end{sdblock}
+  \begin{call}{r}{if Blobs DELETING and no rows left: remove blob}{db}{}\end{call}
+\end{sequencediagram}
+\caption{Processing of a deletion task.}
+\end{figure}
+
+\paragraph{Periodic Replicator.} Runs at a fixed interval and adds tasks for:
+\code{AVAILABLE} blobs with fewer than three copies (replication); blobs with more than three
+copies on \code{OK} nodes, marking the newest excess replicas \code{DELETING}; timed-out
+uploads, marked \code{DELETING}; and any remaining \code{DELETING} replicas, so failed
+deletions are retried (all deletion).
+
+% ============================================================
+\section{Data Design}
+\code{Users} and \code{Blobs} are many-to-many through \code{UserBlobs} (deduplication lets
+one stored blob belong to many users); \code{Blobs} and \code{StorageNodes} are many-to-many
+through \code{BlobLocations}. Blob contents are files on the storage nodes, named by
+\code{blob\_id}. A replica's status changes as follows:
+\begin{itemize}
+  \item \code{UPLOADING} $\rightarrow$ \code{AVAILABLE}: upload or copy succeeded;
+  \item \code{UPLOADING} $\rightarrow$ \code{DELETING}: upload timed out or failed, or was a duplicate;
+  \item \code{AVAILABLE} $\rightarrow$ \code{DELETING}: blob deleted, or replica in excess;
+  \item \code{DELETING} $\rightarrow$ row removed: the node confirmed the deletion.
+\end{itemize}
+Space in \code{used\_storage} is reserved when a row is inserted and released when it is
+removed. \code{update\_time} lets the periodic Replicator find rows stuck in
+\code{UPLOADING} or \code{DELETING}. Transient data consists of the short-lived transfer
+tokens and the Kafka tasks (Section~\ref{sec:interfaces}).
+
+% ============================================================
+\section{Other Interfaces}\label{sec:interfaces}
+
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+\textbf{Interface} & \textbf{Operations} \\
+\midrule
+Client $\to$ Coordinator & HTTPS/JSON: \code{write(blob\_size, token)}, \code{read(blob\_id, token)},
+  \code{delete(blob\_id, token)}. Errors: \code{blob\_not\_found}, authentication failure,
+  no space. \\
+Client $\to$ Storage node & HTTPS, streamed in chunks (e.g.\ 1~MiB): \code{PUT} upload,
+  \code{GET} download with \code{Range} support. Requires a transfer token. \\
+Primary $\to$ secondaries & gRPC client streaming: each chunk is forwarded to both
+  secondaries before it is acknowledged; secondaries return their hashes at the end. \\
+Storage node $\to$ Coordinator & gRPC: write confirmation (\code{blob\_id}, \code{user\_id},
+  \code{blob\_hash}). \\
+Replicator $\leftrightarrow$ Storage node & gRPC: copy a blob from a source node, delete a
+  replica; nodes report results back. \\
+Firebase & Clients sign in and get an ID token, sent with every request; the Coordinator
+  verifies it and maps it to \code{user\_id}. \\
+Kafka & Topics \code{replication} and \code{deletion}, keyed by \code{blob\_id},
+  consumed by the Replicator with exactly-once processing. \\
+\bottomrule
+\end{tabularx}
+
+\paragraph{Monitoring.}\label{sec:monitoring} Every component exposes \code{GET /metrics}
+(Prometheus format) and \code{GET /health}; Prometheus discovers new nodes automatically and
+Grafana visualises the data.
+\begin{itemize}
+  \item \textbf{Coordinator:} API request count and latency, authentication attempts, DB
+    operation count and latency, node selection time, deduplications.
+  \item \textbf{Storage Node:} operation times and counts, integrity and filesystem errors,
+    used, total and physically free space, number of blobs, bytes transferred.
+  \item \textbf{Replicator:} replications and results, replication time, bytes copied,
+    running and pending tasks, retries, age of the oldest pending task.
+\end{itemize}
+Alerts are \emph{critical} (Coordinator down, node failing \code{/health}, \code{/metrics}
+errors for over 2 minutes), \emph{warning} (low free space, high latency) or \emph{info}.
+Dashboards show pending replications, latency, storage node status and Coordinator API
+performance.
+
+% ============================================================
+\section{Infrastructure}\label{sec:infra}
+The system runs on Google Cloud, in one region with three zones, so each blob's three
+replicas sit in separate failure domains (R5) and traffic can fail over between zones (R4).
+The metadata DB is a managed service; all BlobStore components run on Kubernetes.
+
+\medskip\noindent
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Purpose} & \textbf{Choice} & \textbf{Why} \\
+\midrule
+Platform & GKE (Kubernetes) &
+  Restarts failed components, spreads them over zones and scales them. \\
+Load balancer & Cloud Load Balancing (L7) &
+  One public address; sends requests to a Coordinator or to the chosen storage node; skips
+  a failed zone. \\
+Metadata DB & Cloud SQL for PostgreSQL (HA) &
+  Transactions for the atomic operations; a standby copy in another zone takes over if
+  needed. \\
+Task queue & Managed Service for Apache Kafka &
+  Does not lose tasks; Replicators share the work; supports exactly-once processing; run
+  by Google across three zones. \\
+Authentication & Firebase Authentication &
+  Required by the project. \\
+Monitoring & Prometheus, Grafana, Alertmanager &
+  Standard for Kubernetes: collects metrics from every component and finds new pods
+  automatically; dashboards and alerts. \\
+\bottomrule
+\end{tabularx}
+
+\paragraph{Deployment.} The whole system is created from scratch for each run and removed
+afterwards, so no CI/CD is used.
+\begin{itemize}
+  \item \textbf{Terraform} creates the cluster, Cloud SQL, the Kafka cluster with its topics and
+    Artifact Registry; its state is kept in a Cloud Storage bucket shared by the team.
+  \item \textbf{Docker} builds one image for all components, pushed to \textbf{Artifact Registry}.
+  \item \textbf{Persistent Disks} for storage nodes are created by GKE from the StatefulSets.
+  \item \textbf{Secrets} (DB password, token signing keys) are generated by Terraform and
+    stored as Kubernetes Secrets.
+  \item \code{make up} runs all of the above; \code{make down} runs \code{terraform destroy}
+    and deletes leftover disks.
+  \item Firebase is set up once, outside this process.
+\end{itemize}
+
+% ============================================================
+\section{Software Stack}\label{sec:stack}
+All components are written in \textbf{Python} with \code{asyncio}. Most of the work is
+waiting on I/O -- streaming data, database transactions, Kafka and gRPC calls -- and
+\code{asyncio} handles many open transfers in one process; hashing runs in C
+(\code{hashlib}). One language lets all components share the same code for messages, queries
+and tokens.
+
+\medskip\noindent
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+\textbf{Concern} & \textbf{Choice} & \textbf{Why} \\
+\midrule
+Client API & FastAPI &
+  Handles many long uploads and downloads at once. \\
+Internal calls & gRPC (\code{grpcio}) &
+  Typed calls between components; streams data from the primary to the secondaries. \\
+Database & \code{asyncpg}, plain SQL &
+  Async access to PostgreSQL; plain SQL keeps the transactions clear. \\
+Task queue & \code{confluent-kafka} &
+  Standard Kafka client with exactly-once support. \\
+Authentication & \code{firebase-admin}, PyJWT &
+  Check users' Firebase tokens; sign transfer tokens. \\
+Monitoring & \code{prometheus-client} &
+  Provides metrics for Prometheus. \\
+\bottomrule
+\end{tabularx}
+
+\medskip
+The code lives in one repository: a shared package (Protobuf definitions, database queries,
+tokens) and one entry point per component, all built into one container image.
+
+% ============================================================
+\section{Testing}
+All tests include edge cases: \textbf{unit} tests per component; end-to-end
+\textbf{integration} tests including Kafka; \textbf{concurrency} tests (simultaneous uploads
+of the same blob, delete during read); \textbf{failure and recovery} tests (node crashes,
+network failures, interrupted uploads); \textbf{data integrity} tests (blobs match their
+hash); \textbf{load} tests (many clients, large blobs).
+
+% ============================================================
+\section{References}
+\begin{itemize}
+  \item Google Kubernetes Engine (GKE) -- \url{https://cloud.google.com/kubernetes-engine/docs}
+  \item Kubernetes -- \url{https://kubernetes.io/docs/}
+  \item Terraform -- \url{https://developer.hashicorp.com/terraform/docs}
+  \item Docker -- \url{https://docs.docker.com/}
+  \item Artifact Registry -- \url{https://cloud.google.com/artifact-registry/docs}
+  \item Persistent Disk -- \url{https://cloud.google.com/compute/docs/disks/persistent-disks}
+  \item Cloud Load Balancing -- \url{https://cloud.google.com/load-balancing/docs}
+  \item Cloud SQL for PostgreSQL -- \url{https://cloud.google.com/sql/docs/postgres}
+  \item PostgreSQL -- \url{https://www.postgresql.org/docs/}
+  \item Apache Kafka -- \url{https://kafka.apache.org/documentation/}
+  \item Managed Service for Apache Kafka --\\
+    \url{https://cloud.google.com/managed-service-for-apache-kafka/docs}
+  \item Firebase Authentication -- \url{https://firebase.google.com/docs/auth}
+  \item Firebase Admin SDK -- \url{https://firebase.google.com/docs/admin/setup}
+  \item Prometheus -- \url{https://prometheus.io/docs/}
+  \item Alertmanager -- \url{https://prometheus.io/docs/alerting/latest/alertmanager/}
+  \item Grafana -- \url{https://grafana.com/docs/}
+  \item Python \code{asyncio} -- \url{https://docs.python.org/3/library/asyncio.html}
+  \item Python \code{hashlib} -- \url{https://docs.python.org/3/library/hashlib.html}
+  \item FastAPI -- \url{https://fastapi.tiangolo.com/}
+  \item gRPC for Python -- \url{https://grpc.io/docs/languages/python/}
+  \item Protocol Buffers -- \url{https://protobuf.dev/}
+  \item asyncpg -- \url{https://magicstack.github.io/asyncpg/}
+  \item confluent-kafka-python -- \url{https://github.com/confluentinc/confluent-kafka-python}
+  \item PyJWT -- \url{https://pyjwt.readthedocs.io/}
+  \item Prometheus Python client -- \url{https://prometheus.github.io/client_python/}
+\end{itemize}
+
+% ============================================================
+\section{Glossary}
+\begin{description}
+  \item[Blob] An opaque binary object stored by the system.
+  \item[Replica] One copy of a blob on one storage node.
+  \item[Primary node] The storage node that receives a write and forwards it to the two secondaries.
+  \item[Deduplication] Storing identical content only once, detected by \code{blob\_hash}.
+  \item[Zone] An independent failure domain hosting nodes.
+  \item[Exactly-once processing] Every task processed once, with no duplicates and no losses.
+\end{description}
+
+\end{document}

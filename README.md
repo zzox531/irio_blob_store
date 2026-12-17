@@ -34,11 +34,40 @@ Prometheus scrapes `GET /metrics` from every Coordinator, Storage Node and Repli
 `GET /health`. Grafana dashboards cover API performance, latency, storage node status and pending
 replications. Alerts are graded critical / warning / info.
 
+## Building the design document (Linux)
+
+The design document is written in LaTeX (`main.tex`) and compiled to `main.pdf`.
+
+### 1. Install TeX Live
+
+```bash
+sudo apt update
+sudo apt install texlive-latex-base texlive-latex-recommended \
+                 texlive-latex-extra texlive-pictures latexmk
+```
+
+### 2. Compile
+
+```bash
+latexmk -pdf main.tex
+```
+
+`latexmk` runs `pdflatex` as many times as needed for the table of contents and references.
+Useful variants:
+
+```bash
+latexmk -pdf -pvc main.tex   # recompile automatically on every save
+latexmk -c                   # remove build files (.aux, .log, .toc, ...), keep main.pdf
+latexmk -C                   # remove build files and main.pdf
+```
+
+Without `latexmk`, run `pdflatex main.tex` twice.
+
 ## Repository layout
 
 ```
-design_doc.md   Design document
-examples/       Sequence diagrams (Mermaid / HTML)
+main.tex                                LaTeX source of the design document
+main.pdf                                Compiled design document
 ```
 
 ## Status
