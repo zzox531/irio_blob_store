@@ -90,6 +90,7 @@ The metadata database itself is an external service and is not implemented as pa
   \node[ext, below=of fb, yshift=-2.1cm] (mon) {Prometheus\\+ Grafana};
 
   \draw[arr] (client) -- (lb);
+  \draw[arr, <->] (client) -- (fb);
   \draw[arr] (lb) -- (coord);
   \draw[arr] (coord) -- (fb);
   \draw[arr] (coord) -- (db);
@@ -170,7 +171,7 @@ to three nodes at once.
 \begin{enumerate}
   \item The client sends \code{blob\_size} and its Firebase token to a Coordinator, which
     verifies the token and resolves \code{user\_id}.
-  \item In one atomic DB operation the Coordinator finds three \code{OK} nodes in different
+  \item In one atomic DB operation the Coordinator finds at least 2 (ideally 3) \code{OK} nodes in different
     zones with $\code{max\_storage} - \code{used\_storage} \geq \code{blob\_size}$ and picks one
     as primary. It inserts a \code{Blobs} row (\code{blob\_hash = NULL}, \code{UPLOADING}) and
     three \code{BlobLocations} rows (\code{UPLOADING}), and adds \code{blob\_size} to each
@@ -395,7 +396,7 @@ Replicator $\leftrightarrow$ Storage node & gRPC: copy a blob from a source node
 Firebase & Clients sign in and get an ID token, sent with every request; the Coordinator
   verifies it and maps it to \code{user\_id}. \\
 Kafka & Topics \code{replication} and \code{deletion}, keyed by \code{blob\_id},
-  consumed by the Replicator with exactly-once processing. \\
+  consumed by the Replicator with at-least-once processing. \\
 \bottomrule
 \end{tabularx}
 
@@ -435,7 +436,7 @@ Metadata DB & Cloud SQL for PostgreSQL (HA) &
   Transactions for the atomic operations; a standby copy in another zone takes over if
   needed. \\
 Task queue & Managed Service for Apache Kafka &
-  Does not lose tasks; Replicators share the work; supports exactly-once processing; run
+  Does not lose tasks; Replicators share the work; tasks they perform need to be idempotent; run
   by Google across three zones. \\
 Authentication & Firebase Authentication &
   Required by the project. \\
@@ -479,7 +480,7 @@ Internal calls & gRPC (\code{grpcio}) &
 Database & \code{asyncpg}, plain SQL &
   Async access to PostgreSQL; plain SQL keeps the transactions clear. \\
 Task queue & \code{confluent-kafka} &
-  Standard Kafka client with exactly-once support. \\
+  Standard Kafka client with with at-least-once task processing. \\
 Authentication & \code{firebase-admin}, PyJWT &
   Check users' Firebase tokens; sign transfer tokens. \\
 Monitoring & \code{prometheus-client} &
