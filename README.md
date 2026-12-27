@@ -10,23 +10,24 @@ Users authenticate with Firebase.
 
 | Component | Role |
 |-----------|------|
-| **Load balancer** | Spreads client traffic across Coordinators and fails over to other zones. |
-| **Coordinator** | Verifies Firebase ID tokens, deduplicates blobs by hash, picks a storage node with enough free space, issues short-lived upload/read tokens, and records state in the metadata DB. |
-| **Storage Node** | Stores and serves blob data directly to clients, confirms writes/deletes to the Coordinator. |
+| **Load balancer** | Routes all BlobStore requests to healthy Coordinators across zones and relays their responses. |
+| **Coordinator** | Verifies Firebase ID tokens and picks storage nodes. It streams blobs in chunks, deduplicates uploads and updates metadata. |
+| **Storage Node** | Stores blobs on local disk. Coordinators read and write them over private gRPC streams. |
 | **Replicator** | Consumes replication tasks and keeps the right number of replicas of each blob. |
 | **Metadata DB** | Tables: `Users`, `Blobs`, `UserBlobs`, `StorageNodes`, `BlobLocations`. |
 | **Task queue (Kafka)** | At-least-once delivery for `replication` and `deletion` topics. |
 
 ### Request flow
 
-- **Write:** client sends `blob_hash` + `blob_size` to a Coordinator → gets back `blob_id`, a storage
-  node address and an upload token → uploads directly to the storage node → node confirms to the
-  Coordinator, which marks the blob `AVAILABLE` and queues replication. Already-stored blobs (same hash)
-  are deduplicated and simply linked to the user.
-- **Read:** Coordinator checks ownership, returns a storage node address and a read token; the client
-  downloads directly from the node.
-- **Delete:** removes the user's link to the blob; the data itself is deleted from all nodes only when
-  no other user references it.
+Each operation uses one HTTPS request to the load balancer. The client sends its Firebase
+ID token in the `Authorization` header.
+
+- For `POST /v1/blobs`, the client sets `Content-Length` to the total size and streams the raw
+  bytes. The Coordinator forwards each chunk to the primary and returns the new or existing `blob_id`.
+- For `GET /v1/blobs/{id}`, the Coordinator checks ownership, then streams the whole blob
+  or the requested byte range back to the client.
+- `DELETE /v1/blobs/{id}` removes the user's link to the blob. The Replicator deletes the
+  replicas when no owners remain.
 
 ## Monitoring
 
