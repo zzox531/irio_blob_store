@@ -298,10 +298,10 @@ repairs blobs that lost copies (e.g.\ a lost node, disk or zone). Both task type
 
 \paragraph{Replication task.} In one atomic DB operation the Replicator checks that the blob
 is \code{AVAILABLE} and counts its healthy replicas $n$ (\code{AVAILABLE} or
-\code{UPLOADING}). If $n < 3$, it picks a source node and $3 - n$ target nodes in different
+\code{UPLOADING}) on \code{OK} nodes. If $n < 3$, it picks a source node and $3 - n$ target nodes in different
 zones, inserts \code{UPLOADING} rows for them and reserves their space. Each target copies
 the blob from the source and reports back; the Replicator then sets the replica to
-\code{AVAILABLE}, unless it has meanwhile become \code{DELETING}.
+\code{AVAILABLE}, but only if it is still \code{UPLOADING} and the blob is still \code{AVAILABLE}.
 
 \begin{figure}[H]
 \centering\footnotesize
@@ -313,13 +313,12 @@ the blob from the source and reports back; the Replicator then sets the replica 
   \newinst[0.8]{sn}{Source Node}
 
   \begin{call}{r}{consume}{k}{replicate(blob\_id)}\end{call}
-  \begin{call}{r}{AVAILABLE? count copies}{db}{n $<$ 3}\end{call}
-  \begin{call}{r}{atomic: rows UPLOADING, used += size}{db}{}\end{call}
+  \begin{call}{r}{atomic: check OK copies, reserve $3 - n$ nodes}{db}{source, targets}\end{call}
   \begin{sdblock}{loop}{for each of the $3 - n$ target nodes}
     \msg{r}{copy(blob\_id, source addr)}{tn}
     \begin{call}{tn}{fetch blob}{sn}{blob}\end{call}
     \msg{tn}{copy done}{r}
-    \begin{call}{r}{if UPLOADING: AVAILABLE}{db}{}\end{call}
+    \begin{call}{r}{if UPLOADING \& blob AVAILABLE: set AVAILABLE}{db}{}\end{call}
   \end{sdblock}
 \end{sequencediagram}
 \caption{Processing of a replication task.}
@@ -345,7 +344,7 @@ excess replicas were deleted.
   \begin{sdblock}{loop}{for each DELETING replica}
     \msg{r}{delete(blob\_id)}{sn}
     \msg{sn}{deleted}{r}
-    \begin{call}{r}{atomic: remove row, used -= size}{db}{}\end{call}
+    \begin{call}{r}{atomic: remove row, if removed: used -= size}{db}{}\end{call}
   \end{sdblock}
   \begin{call}{r}{if Blobs DELETING and no rows left: remove blob}{db}{}\end{call}
 \end{sequencediagram}
@@ -353,7 +352,7 @@ excess replicas were deleted.
 \end{figure}
 
 \paragraph{Periodic Replicator.} Runs at a fixed interval and adds tasks for:
-\code{AVAILABLE} blobs with fewer than three copies (replication); blobs with more than three
+\code{AVAILABLE} blobs with fewer than three copies on \code{OK} nodes (replication); blobs with more than three
 copies on \code{OK} nodes, marking the newest excess replicas \code{DELETING}; timed-out
 uploads, marked \code{DELETING}; and any remaining \code{DELETING} replicas, so failed
 deletions are retried (all deletion).
